@@ -7,9 +7,10 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
-// UPDATE THESE WITH YOUR TELEGRAM BOT CREDENTIALS
+// ENVIRONMENT VARIABLES (Set these in Railway -> Variables)
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+const RAILWAY_PUBLIC_DOMAIN = process.env.RAILWAY_PUBLIC_DOMAIN; // Provided automatically by Railway
 
 const DATA_FILE = path.join(__dirname, 'applications.json');
 
@@ -78,18 +79,17 @@ LOAN DETAILS:
 
 STATUS: Pending Review`;
 
-    // Inline buttons pointing back to server action endpoints (or deep links)
     const inlineKeyboardMarkup = {
-    inline_keyboard: [
-        [
-            { text: '✅ Approve', callback_data: `approve_${newApplication.id}` },
-            { text: '❌ Reject', callback_data: `reject_${newApplication.id}` }
+        inline_keyboard: [
+            [
+                { text: '✅ Approve', callback_data: `approve_${newApplication.id}` },
+                { text: '❌ Reject', callback_data: `reject_${newApplication.id}` }
+            ]
         ]
-    ]
-};
+    };
 
     try {
-        await axios.post(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        await axios.post(`https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage`, {
             chat_id: TELEGRAM_CHAT_ID,
             text: message,
             parse_mode: 'Markdown',
@@ -98,34 +98,45 @@ STATUS: Pending Review`;
     } catch (err) {
         console.error('Telegram notification failed:', err.message);
     }
-res.json({ success: true, applicationId: newApplication.id, message: 'Application submitted for validation.' });
+
+    res.json({ success: true, applicationId: newApplication.id, message: 'Application submitted for validation.' });
 });
 
-// New intermediate link endpoint handling redirections when the admin clicks Approve on Telegram
+// Intermediate link endpoint handling redirections if needed
 app.get('/api/admin-approve/:id', (req, res) => {
     const appId = req.params.id;
     const applications = readData();
     const appIndex = applications.findIndex(a => a.id === appId);
 
     if (appIndex !== -1) {
-        // Update database configuration profile parameters
         applications[appIndex].status = 'Approved';
         writeData(applications);
         console.log(`Application ${appId} marked as Approved via web redirect link callback sequence.`);
     }
 
-    // Instantly navigate the browser context window to your deployment URL target
-    res.redirect('https://onrender.com');
+    // Redirect back to your Railway app root URL
+    const redirectUrl = RAILWAY_PUBLIC_DOMAIN ? `https://${RAILWAY_PUBLIC_DOMAIN}` : '/';
+    res.redirect(redirectUrl);
 });
 
 // Endpoint handling webhook responses from Telegram for Inline Buttons
-app.post('/api/telegram-webhook', (req, res) => {
+app.post('/api/telegram-webhook', async (req, res) => {
     const callbackQuery = req.body.callback_query;
     if (!callbackQuery) return res.sendStatus(200);
 
+    const callbackQueryId = callbackQuery.id;
     const data = callbackQuery.data; // e.g. "approve_APP-1700000000"
     const messageId = callbackQuery.message.message_id;
     const chatStatusText = callbackQuery.message.text;
+
+    // Acknowledge the button click immediately so Telegram stops the loading spinner
+    try {
+        await axios.post(`https://telegram.org{TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+            callback_query_id: callbackQueryId
+        });
+    } catch (err) {
+        console.error('Failed to answer callback query:', err.message);
+    }
 
     const [action, appId] = data.split('_');
     const applications = readData();
@@ -135,16 +146,20 @@ app.post('/api/telegram-webhook', (req, res) => {
         applications[appIndex].status = action === 'approve' ? 'Approved' : 'Rejected';
         writeData(applications);
 
-        // Update the telegram message visually to reflect processing completion
+        // Update the Telegram message visually to reflect processing completion
         const statusEmoji = action === 'approve' ? '✅ APPROVED' : '❌ REJECTED';
         const updatedText = `${chatStatusText}\n\n[Status Updated: ${statusEmoji}]`;
 
-        axios.post(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/editMessageText`, {
-            chat_id: TELEGRAM_CHAT_ID,
-            message_id: messageId,
-            text: updatedText,
-            reply_markup: { inline_keyboard: [] } // Removes buttons
-        }).catch(err => console.error(err.message));
+        try {
+            await axios.post(`https://telegram.org{TELEGRAM_BOT_TOKEN}/editMessageText`, {
+                chat_id: TELEGRAM_CHAT_ID,
+                message_id: messageId,
+                text: updatedText,
+                reply_markup: { inline_keyboard: [] } // Removes buttons
+            });
+        } catch (err) {
+            console.error('Failed to update Telegram message:', err.message);
+        }
     }
 
     res.sendStatus(200);
@@ -153,10 +168,7 @@ app.post('/api/telegram-webhook', (req, res) => {
 // Return the current status of an application
 app.get('/api/status/:id', (req, res) => {
     const applications = readData();
-
-    const application = applications.find(
-        item => item.id === req.params.id
-    );
+    const application = applications.find(item => item.id === req.params.id);
 
     if (!application) {
         return res.status(404).json({
@@ -172,5 +184,24 @@ app.get('/api/status/:id', (req, res) => {
     });
 });
 
+// Start server and automatically register the Telegram Webhook on Railway
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Server handling steps live on port ${PORT}`));
+app.listen(PORT, async () => {
+    console.log(`Server handling steps live on port ${PORT}`);
+
+    if (RAILWAY_PUBLIC_DOMAIN && TELEGRAM_BOT_TOKEN) {
+        const webhookUrl = `https://${RAILWAY_PUBLIC_DOMAIN}/api/telegram-webhook`;
+        try {
+            const response = await axios.post(
+                `https://telegram.org{TELEGRAM_BOT_TOKEN}/setWebhook`,
+                { url: webhookUrl }
+            );
+            console.log('Telegram Webhook registered:', response.data);
+        } catch (err) {
+            console.error('Failed to register Telegram Webhook:', err.message);
+        }
+    } else {
+        console.warn('Skipping webhook setup: Ensure RAILWAY_PUBLIC_DOMAIN and TELEGRAM_BOT_TOKEN are set.');
+    }
+});
+
